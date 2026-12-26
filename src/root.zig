@@ -684,11 +684,57 @@ const mappings = struct {
             if (trimmed) |mapping| unmap(mapping);
             if (taken) |mapping| return mapping;
         }
+        if (native_os == .windows) return windowsMap();
         const mapping = PageAllocator.map(
             segment_size,
             .fromByteUnits(segment_size),
         ) orelse return null;
         return @alignCast(mapping);
+    }
+
+    /// `PageAllocator.map` fails for this alignment on Windows, unless the
+    /// address happens to be aligned. So find an aligned address inside a
+    /// larger reservation, release that, and map there.
+    fn windowsMap() ?Mapping {
+        const ntdll = windows.ntdll;
+        const process = windows.GetCurrentProcess();
+        for (0..16) |_| {
+            var address: ?*anyopaque = null;
+            var size: windows.SIZE_T = 2 * segment_size;
+            if (ntdll.NtAllocateVirtualMemory(
+                process,
+                @ptrCast(&address),
+                0,
+                &size,
+                .{ .RESERVE = true },
+                .{ .NOACCESS = true },
+            ) != .SUCCESS) return null;
+            const aligned = std.mem.alignForward(
+                usize,
+                @intFromPtr(address),
+                segment_size,
+            );
+            size = 0;
+            _ = ntdll.NtFreeVirtualMemory(
+                process,
+                @ptrCast(&address),
+                &size,
+                .{ .RELEASE = true },
+            );
+
+            address = @ptrFromInt(aligned);
+            size = segment_size;
+            // Fails when another thread took the address meanwhile.
+            if (ntdll.NtAllocateVirtualMemory(
+                process,
+                @ptrCast(&address),
+                0,
+                &size,
+                .{ .RESERVE = true, .COMMIT = true },
+                .{ .READWRITE = true },
+            ) == .SUCCESS) return @ptrFromInt(aligned);
+        }
+        return null;
     }
 
     fn give(mapping: Mapping) void {
