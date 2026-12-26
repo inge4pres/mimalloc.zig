@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIG_VERSION: 0.17.1
+
+jobs:
+  test:
+    name: test ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - ubuntu-24.04 # x86_64
+          - ubuntu-24.04-arm
+          - macos-15-intel
+          - macos-15 # aarch64
+          - windows-2025 # x86_64
+          - windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: zig build test --summary all
+      # Asserts compiled out, which is what users run.
+      - run: zig build test -Doptimize=fast --summary all
+
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: zig fmt --check .
+
+  tsan:
+    name: tsan ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: zig build test -Dtsan --summary all
+
+  wasm:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+      - run: zig test src/root.zig -target wasm32-wasi --test-cmd wasmtime --test-cmd-bin
+
+  # Linux only, as `bench` reads the peak memory from /proc.
+  bench:
+    name: bench ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: microsoft/mimalloc
+          # 3.7.3, the baseline of the numbers in the README.
+          ref: 2ee7ccfd8929cb22178d678b9855fdf1b10327b0
+          path: mimalloc-c
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: zig build -Doptimize=fast -Dmimalloc-c=mimalloc-c
+      - name: Run benchmarks
+        run: |
+          {
+            echo "## Benchmarks on ${{ matrix.runner }}, $(nproc) CPUs"
+            echo
+            echo "Best wall time of three runs and peak memory. Shared runners are noisy: compare columns of one run, not runs."
+            echo
+            .github/scripts/bench.sh ./zig-out/bin/bench
+          } | tee bench-${{ matrix.runner }}.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.runner }}
+          path: bench-${{ matrix.runner }}.md
