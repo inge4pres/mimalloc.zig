@@ -7,7 +7,18 @@
 //! Memory is mapped in 4 MiB aligned segments. A segment is split in pages of
 //! equal length, and a page serves blocks of a single size class. Masking a
 //! block address finds the segment header, which holds all page metadata.
-//! Anything above `block_size_max` is mapped directly.
+//!
+//! | block size | page              |
+//! |------------|-------------------|
+//! | to 8 KiB   | 64 KiB            |
+//! | to 64 KiB  | 512 KiB           |
+//! | to 512 KiB | the whole segment |
+//!
+//! Anything above `block_size_max` takes a whole mapping of segment size, or
+//! is mapped directly when it does not fit one.
+//!
+//! Segments and those whole mappings come from `mappings`, which keeps some
+//! of what is given back, and unmaps what stays unused.
 //!
 //! ## Ownership
 //!
@@ -32,6 +43,13 @@
 //! them. The first remote free into a full page clears `full_bit` and thereby
 //! becomes the only one responsible for handing the page back to its heap,
 //! through `Heap.delayed`.
+//!
+//! ## Targets
+//!
+//! Threads need a 64-bit target and a way to tell that a thread is gone:
+//! probing its id on Linux and Windows, a libc destructor elsewhere. Single
+//! threaded builds have neither limit. Wasm is single threaded only, and
+//! never returns memory, as it cannot.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -46,28 +64,85 @@ const windows = std.os.windows;
 const is_wasm = builtin.cpu.arch.isWasm();
 
 comptime {
-    if (is_wasm and !builtin.single_threaded) {
-        @compileError("mimalloc: Wasm threads are not supported");
+    if (!builtin.single_threaded) {
+        if (is_wasm) @compileError("mimalloc: Wasm threads are not supported");
+        // `Page.remote_free` and `Heap.owner` are 64-bit atomics.
+        if (@bitSizeOf(usize) < 64) {
+            @compileError("mimalloc: threads need a 64-bit target");
+        }
+        // See `ownerAlive`.
+        if (native_os != .linux and native_os != .windows and !exit_hook) {
+            @compileError("mimalloc: no way to tell when a thread exits");
+        }
     }
+}
+
+/// `std.atomic.Value`, except that a single thread needs no atomic
+/// operations. This is what makes 64 bits work on Wasm.
+fn Atomic(comptime T: type) type {
+    if (!builtin.single_threaded) return std.atomic.Value(T);
+    return extern struct {
+        raw: T,
+
+        const Self = @This();
+        const Order = std.builtin.AtomicOrder;
+
+        fn init(value: T) Self {
+            return .{ .raw = value };
+        }
+
+        fn load(self: *const Self, _: Order) T {
+            return self.raw;
+        }
+
+        fn store(self: *Self, value: T, _: Order) void {
+            self.raw = value;
+        }
+
+        fn swap(self: *Self, value: T, _: Order) T {
+            defer self.raw = value;
+            return self.raw;
+        }
+
+        fn cmpxchgStrong(self: *Self, old: T, new: T, _: Order, _: Order) ?T {
+            if (self.raw != old) return self.raw;
+            self.raw = new;
+            return null;
+        }
+
+        const cmpxchgWeak = cmpxchgStrong;
+
+        fn fetchAdd(self: *Self, value: T, order: Order) T {
+            return self.swap(self.raw + value, order);
+        }
+
+        fn fetchSub(self: *Self, value: T, order: Order) T {
+            return self.swap(self.raw - value, order);
+        }
+    };
 }
 
 /// Where threads cannot be probed, which are all targets that link libc, a
 /// destructor releases the heap instead.
 const exit_hook = !builtin.single_threaded and builtin.link_libc and
-    native_os != .linux and native_os != .windows;
+    native_os != .linux and native_os != .windows and
+    std.c.pthread_key_t != void;
 
-const segment_size: usize = 4 * 1024 * 1024;
+const segment_shift = 22;
+const segment_size: usize = 1 << segment_shift;
 const small_page_shift = 16;
 const medium_page_shift = 19;
+// A page has room for seven blocks at least.
 const small_size_max: u32 = 8 * 1024;
-const block_size_max: u32 = 64 * 1024;
+const medium_size_max: u32 = 64 * 1024;
+const block_size_max: u32 = 512 * 1024;
 
 const word_size = 8;
 const bin_count = binFromSize(block_size_max) + 1;
 
 /// Set in `Page.remote_free` when the page is full and no remote free
-/// happened since. Block addresses always leave this bit clear.
-const full_bit: usize = 1;
+/// happened since. Block offsets always leave this bit clear.
+const full_bit: u64 = 1;
 
 const Block = struct {
     next: ?*Block,
@@ -93,9 +168,11 @@ const Page = extern struct {
 
     // On a cache line of their own, or else each remote free would take the
     // line away from the owner, which writes `free` for every block.
-    /// Pushed to by any thread, emptied by the heap owner only. Taking the
-    /// whole list at once is what makes it immune to ABA.
-    remote_free: std.atomic.Value(usize) align(64) = .init(0),
+    /// A list pushed to by any thread, emptied by the heap owner only. Taking
+    /// the whole list at once is what makes it immune to ABA. The low half is
+    /// the offset of the first block in the segment, with `full_bit`, and the
+    /// high half is the number of blocks.
+    remote_free: Atomic(u64) align(64) = .init(0),
     /// Link in `Heap.delayed`.
     delayed_next: ?*Page = null,
 
@@ -126,15 +203,19 @@ const Page = extern struct {
         const word = page.remote_free.swap(0, .acquire);
         assert(word & full_bit == 0);
 
-        const head: *Block = @ptrFromInt(word);
-        var tail = head;
-        var count: u32 = 1;
-        while (tail.next) |next| : (count += 1) {
-            assert(count < page.used);
-            tail = next;
-        }
+        const base = @intFromPtr(Segment.fromAddress(@intFromPtr(page)));
+        const head: *Block = @ptrFromInt(base + @as(u32, @truncate(word)));
+        const count: u32 = @intCast(word >> 32);
+        assert(count > 0);
         assert(count <= page.used);
-        tail.next = page.free;
+        // The usual caller has an empty free list, and then the count in
+        // the word saves reading every block, which another core wrote.
+        if (page.free) |free_old| {
+            var tail = head;
+            for (1..count) |_| tail = tail.next.?;
+            assert(tail.next == null);
+            tail.next = free_old;
+        }
         page.free = head;
         page.used -= count;
     }
@@ -175,17 +256,22 @@ const Page = extern struct {
 const PageKind = enum {
     small,
     medium,
+    /// A single page which takes the whole segment.
+    large,
 
     fn fromBlockSize(block_size: u32) PageKind {
         assert(block_size >= word_size);
         assert(block_size <= block_size_max);
-        return if (block_size <= small_size_max) .small else .medium;
+        if (block_size <= small_size_max) return .small;
+        if (block_size <= medium_size_max) return .medium;
+        return .large;
     }
 
     fn pageShift(kind: PageKind) u5 {
         return switch (kind) {
             .small => small_page_shift,
             .medium => medium_page_shift,
+            .large => segment_shift,
         };
     }
 
@@ -283,17 +369,22 @@ const Heap = struct {
     queues: [bin_count]*Page = @splat(&page_empty),
     /// Segments with free pages, for each page kind.
     segments: std.enums.EnumArray(PageKind, ?*Segment) = .initFill(null),
+    /// A segment without pages in use, kept for any kind: or else a program
+    /// freeing and allocating at the edge of a segment would map each time.
+    segment_spare: ?*Segment = null,
+    /// Counts `allocSlow`.
+    slow_count: u32 = 0,
     /// Link in `heaps`, constant once published.
     next: ?*Heap = null,
 
     /// Thread id of the owner in the low half, zero when there is none. The
     /// high half counts the owners so far, so that taking over a heap fails
     /// when it is based on a stale read.
-    owner: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
+    owner: Atomic(u64) align(std.atomic.cache_line) = .init(0),
     /// Process id of the owner, only meaningful on Linux.
-    pid: std.atomic.Value(i32) = .init(0),
+    pid: Atomic(i32) = .init(0),
     /// Formerly full pages with remote frees. Pushed to by any thread.
-    delayed: std.atomic.Value(?*Page) = .init(null),
+    delayed: Atomic(?*Page) = .init(null),
 
     fn alloc(heap: *Heap, bin: u8) ?*Block {
         assert(bin > 0);
@@ -311,6 +402,8 @@ const Heap = struct {
             heapAcquire() orelse return null
         else
             heap_or_empty;
+        heap.slow_count +%= 1;
+        if (heap.slow_count % 64 == 0) mappings.tick();
         heap.delayedDrain();
         // Each iteration returns or removes the page, except when a remote
         // free wins the race with `markFull`: then the next one returns.
@@ -350,13 +443,19 @@ const Heap = struct {
     /// the page may be unmapped at any time, unless it was full: then it
     /// stays until the owner finds it in `delayed`.
     fn freeRemote(heap: *Heap, page: *Page, block: *Block) void {
-        assert(@intFromPtr(block) & full_bit == 0);
+        const base = @intFromPtr(Segment.fromAddress(@intFromPtr(block)));
+        const offset: u64 = @intFromPtr(block) - base;
+        assert(offset & full_bit == 0);
         var word = page.remote_free.load(.monotonic);
         while (true) {
-            block.next = @ptrFromInt(word & ~full_bit);
+            const offset_head: u32 = @truncate(word & ~full_bit);
+            block.next = if (offset_head == 0)
+                null
+            else
+                @ptrFromInt(base + offset_head);
             word = page.remote_free.cmpxchgWeak(
                 word,
-                @intFromPtr(block),
+                ((word >> 32) + 1) << 32 | offset,
                 .acq_rel,
                 .monotonic,
             ) orelse break;
@@ -392,11 +491,14 @@ const Heap = struct {
     }
 
     /// Keeps the last page of a size class, or else a program freeing and
-    /// allocating a single block would initialize a page each time.
+    /// allocating a single block would initialize a page each time. Not for
+    /// large pages: each would hold on to megabytes of touched memory, while
+    /// the segment kept by `pageRelease` serves all their size classes.
     fn pageEmptied(heap: *Heap, page: *Page) void {
         assert(page.used == 0);
         assert(!page.is_full);
-        if (page.queue_next == null and page.queue_prev == null) return;
+        const is_last = page.queue_next == null and page.queue_prev == null;
+        if (is_last and page.block_size <= medium_size_max) return;
         heap.pageRelease(page);
     }
 
@@ -411,19 +513,30 @@ const Heap = struct {
         if (was_exhausted) heap.segmentPush(segment);
 
         if (segment.pages_free != segment.kind.maskAll()) return;
-        // Keep one, for the same reason as in `pageEmptied`.
-        if (segment.next == null and segment.prev == null) return;
         heap.segmentRemove(segment);
-        segmentUnmap(segment);
+        if (heap.segment_spare == null) {
+            heap.segment_spare = segment;
+        } else {
+            segmentUnmap(segment);
+        }
     }
 
     fn pageFresh(heap: *Heap, bin: u8) ?*Page {
         assert(heap.queueHead(bin) == null);
         const kind: PageKind = .fromBlockSize(sizeFromBin(bin));
         if (heap.segments.get(kind) == null) {
-            heap.collectAll();
+            // Not for large pages: they come and go with single blocks,
+            // which is too often to walk every page of the heap.
+            if (heap.segment_spare == null and kind != .large) {
+                heap.collectAll();
+            }
             if (heap.segments.get(kind) == null) {
-                const segment = segmentMap(heap, kind) orelse return null;
+                const segment = if (heap.segment_spare) |spare| spare: {
+                    heap.segment_spare = null;
+                    spare.kind = kind;
+                    spare.pages_free = kind.maskAll();
+                    break :spare spare;
+                } else segmentMap(heap, kind) orelse return null;
                 heap.segmentPush(segment);
             }
         }
@@ -508,21 +621,11 @@ var heap_empty: Heap = .{};
 threadlocal var heap_local: *Heap = &heap_empty;
 
 /// All heaps ever created, which are never unmapped.
-var heaps: std.atomic.Value(?*Heap) = .init(null);
-var segments_mapped: std.atomic.Value(u32) = .init(0);
-
-/// Segments given back on Wasm, where memory cannot be returned.
-var wasm_segments: ?*Segment = null;
+var heaps: Atomic(?*Heap) = .init(null);
+var segments_mapped: Atomic(u32) = .init(0);
 
 fn segmentMap(heap: *Heap, kind: PageKind) ?*Segment {
-    const segment: *Segment = if (is_wasm)
-        wasmSegmentMap() orelse return null
-    else
-        @ptrCast(@alignCast(PageAllocator.map(
-            segment_size,
-            .fromByteUnits(segment_size),
-        ) orelse return null));
-    assert(@intFromPtr(segment) % segment_size == 0);
+    const segment: *Segment = @ptrCast(mappings.take() orelse return null);
     // The pages are initialized when they are taken.
     segment.heap = heap;
     segment.kind = kind;
@@ -539,34 +642,167 @@ fn segmentUnmap(segment: *Segment) void {
     assert(segment.prev == null);
     const before = segments_mapped.fetchSub(1, .monotonic);
     assert(before > 0);
-    if (is_wasm) {
-        segment.next = wasm_segments;
-        wasm_segments = segment;
-        return;
-    }
-    const bytes: [*]align(std.heap.page_size_min) u8 =
-        @ptrCast(@alignCast(segment));
-    PageAllocator.unmap(bytes[0..segment_size]);
+    mappings.give(@ptrCast(@alignCast(segment)));
 }
 
-fn wasmSegmentMap() ?*Segment {
-    if (wasm_segments) |segment| {
-        wasm_segments = segment.next;
-        return segment;
+/// Memory in units of `segment_size`, aligned to it: for segments, and for
+/// allocations too large for a page. Some of what is given back stays here,
+/// untouched and ready to use, because mapping memory and touching it for the
+/// first time costs far more than everything else this allocator does.
+const mappings = struct {
+    const Mapping = [*]align(segment_size) u8;
+
+    var lock: std.atomic.Mutex = .unlocked;
+    /// The most recently given is the last one and the first to be taken.
+    /// With half as many, eight threads churning large blocks were measured
+    /// to map 20 times more often, which made them five times slower.
+    var cached: [32]Mapping = undefined;
+    var cached_count: u32 = 0;
+    /// The least `cached_count` since `trim_last`. As many mappings were
+    /// not needed in all that time.
+    var cached_count_low: u32 = 0;
+    var trim_last: u64 = 0;
+    /// Long enough for a program to come back to what it just freed, which
+    /// was measured to matter, and short next to how long memory is held.
+    const trim_period_ms = 100;
+
+    /// On Wasm memory cannot be returned, so everything is kept, linked
+    /// through the first word.
+    var wasm_free: ?*WasmFree = null;
+    const WasmFree = struct { next: ?*WasmFree align(segment_size) };
+
+    fn take() ?Mapping {
+        if (is_wasm) return wasmTake();
+        const now = clockMs();
+        if (lockSpin()) {
+            const taken: ?Mapping = if (cached_count > 0) taken: {
+                cached_count -= 1;
+                break :taken cached[cached_count];
+            } else null;
+            const trimmed = trim(now);
+            lock.unlock();
+            if (trimmed) |mapping| unmap(mapping);
+            if (taken) |mapping| return mapping;
+        }
+        const mapping = PageAllocator.map(
+            segment_size,
+            .fromByteUnits(segment_size),
+        ) orelse return null;
+        return @alignCast(mapping);
     }
-    const wasm_page_size = 64 * 1024;
-    const pages = segment_size / wasm_page_size;
-    // Memory grows in steps much smaller than a segment and others grow it
-    // too, so the end of it is aligned only by chance. A segment at address
-    // zero would be a null pointer.
-    const current = @wasmMemorySize(0);
-    const first = std.mem.alignForward(usize, @max(current, 1), pages);
-    const index = @wasmMemoryGrow(0, first - current + pages);
-    if (index == -1) return null;
-    // Single threaded, so nobody grew the memory in between.
-    assert(index == current);
-    return @ptrFromInt(first * wasm_page_size);
-}
+
+    fn give(mapping: Mapping) void {
+        if (is_wasm) {
+            const free_new: *WasmFree = @ptrCast(mapping);
+            free_new.next = wasm_free;
+            wasm_free = free_new;
+            return;
+        }
+        const now = clockMs();
+        if (lockSpin()) {
+            const is_cached = cached_count < cached.len;
+            if (is_cached) {
+                cached[cached_count] = mapping;
+                cached_count += 1;
+            }
+            const trimmed = trim(now);
+            lock.unlock();
+            if (trimmed) |mapping_old| unmap(mapping_old);
+            if (is_cached) return;
+        }
+        unmap(mapping);
+    }
+
+    /// For programs which no longer give or take: without this the cache
+    /// would stay as it is forever.
+    fn tick() void {
+        if (is_wasm) return;
+        const now = clockMs();
+        if (!lock.tryLock()) return;
+        const trimmed = trim(now);
+        lock.unlock();
+        if (trimmed) |mapping| unmap(mapping);
+    }
+
+    /// Requires the lock. Once per period returns the oldest mapping, for
+    /// the caller to unmap, if the cache was never empty meanwhile. So a
+    /// cache in use keeps what it needs and an idle one drains.
+    fn trim(now_ms: u64) ?Mapping {
+        cached_count_low = @min(cached_count_low, cached_count);
+        // A clock going backwards trims early, which is harmless.
+        if (now_ms -% trim_last < trim_period_ms) return null;
+        trim_last = now_ms;
+        if (cached_count_low == 0) {
+            cached_count_low = cached_count;
+            return null;
+        }
+        const oldest = cached[0];
+        cached_count -= 1;
+        std.mem.copyForwards(
+            Mapping,
+            cached[0..cached_count],
+            cached[1 .. cached_count + 1],
+        );
+        cached_count_low = cached_count;
+        return oldest;
+    }
+
+    /// Monotonic where that is cheap. Precision does not matter.
+    fn clockMs() u64 {
+        switch (native_os) {
+            .windows => {
+                // In units of 100 ns. A torn read is as harmless as a clock
+                // going backwards.
+                const time = &windows.SharedUserData.InterruptTime;
+                const high: u64 = @intCast(time.High1Time);
+                return (high << 32 | time.LowPart) / 10_000;
+            },
+            .linux => {
+                var ts: linux.timespec = undefined;
+                _ = linux.clock_gettime(.MONOTONIC_COARSE, &ts);
+                return @intCast(ts.sec * 1000 + @divFloor(ts.nsec, 1_000_000));
+            },
+            else => {
+                var ts: std.c.timespec = undefined;
+                _ = std.c.clock_gettime(.MONOTONIC, &ts);
+                return @intCast(ts.sec * 1000 + @divFloor(ts.nsec, 1_000_000));
+            },
+        }
+    }
+
+    /// Gives up under contention: the lock is only ever held for an instant,
+    /// unless its holder is descheduled, and then mapping beats waiting.
+    fn lockSpin() bool {
+        for (0..64) |_| {
+            if (lock.tryLock()) return true;
+            std.atomic.spinLoopHint();
+        }
+        return false;
+    }
+
+    fn unmap(mapping: Mapping) void {
+        PageAllocator.unmap(mapping[0..segment_size]);
+    }
+
+    fn wasmTake() ?Mapping {
+        if (wasm_free) |free_old| {
+            wasm_free = free_old.next;
+            return @ptrCast(free_old);
+        }
+        const wasm_page_size = 64 * 1024;
+        const pages = segment_size / wasm_page_size;
+        // Memory grows in steps much smaller than a segment and others grow
+        // it too, so the end of it is aligned only by chance. A mapping at
+        // address zero would be a null pointer.
+        const current = @wasmMemorySize(0);
+        const first = std.mem.alignForward(usize, @max(current, 1), pages);
+        const index = @wasmMemoryGrow(0, first - current + pages);
+        if (index == -1) return null;
+        // Single threaded, so nobody grew the memory in between.
+        assert(index == current);
+        return @ptrFromInt(first * wasm_page_size);
+    }
+};
 
 fn threadId() u32 {
     return switch (native_os) {
@@ -588,7 +824,7 @@ fn ownerAlive(heap: *const Heap, tid: u32, tid_self: u32, pid_self: i32) bool {
             if (heap.pid.load(.monotonic) != pid_self) return true;
             // Ids are reused, so the former owner of our id is dead.
             if (tid == tid_self) return false;
-            const result = linux.tgkill(pid_self, @bitCast(tid), @enumFromInt(0));
+            const result = linux.tgkill(pid_self, @bitCast(tid), @fromBackingInt(@intCast(0)));
             return linux.errno(result) != .SRCH;
         },
         .windows => {
@@ -690,15 +926,26 @@ fn heapCreate(tid_self: u32, pid_self: i32) ?*Heap {
 }
 
 var exit_key: std.c.pthread_key_t = undefined;
-var exit_key_once: std.c.pthread_once_t = std.c.PTHREAD_ONCE_INIT;
-
-fn exitKeyCreate() callconv(.c) void {
-    // On failure heaps are never released, and each thread makes a new one.
-    _ = std.c.pthread_key_create(&exit_key, exitHook);
-}
+var exit_key_state: Atomic(enum(u8) { none, creating, ready, failed }) =
+    .init(.none);
 
 fn exitHookArm(heap: *Heap) void {
-    _ = std.c.pthread_once(&exit_key_once, exitKeyCreate);
+    while (true) switch (exit_key_state.load(.acquire)) {
+        .none => if (exit_key_state.cmpxchgStrong(
+            .none,
+            .creating,
+            .acquire,
+            .monotonic,
+        ) == null) {
+            const created =
+                std.c.pthread_key_create(&exit_key, exitHook) == .SUCCESS;
+            exit_key_state.store(if (created) .ready else .failed, .release);
+        },
+        .creating => std.atomic.spinLoopHint(),
+        .ready => break,
+        // Heaps are never released then, and each thread makes a new one.
+        .failed => return,
+    };
     _ = std.c.pthread_setspecific(exit_key, heap);
 }
 
@@ -736,6 +983,21 @@ fn sizeFromBin(bin: u8) u32 {
     return ((5 + quarter) << (log2 - 2)) * word_size;
 }
 
+/// What an allocation takes when it is too large for a page.
+const Big = enum {
+    /// One unit of `mappings`.
+    mapping,
+    /// Its own mapping, straight from the operating system.
+    direct,
+
+    fn fromRequest(len: usize, alignment: Alignment) Big {
+        assert(binFromRequest(len, alignment) == null);
+        if (len > segment_size) return .direct;
+        if (alignment.toByteUnits() > segment_size) return .direct;
+        return .mapping;
+    }
+};
+
 /// Returns null when the allocation is too large for a page.
 fn binFromRequest(len: usize, alignment: Alignment) ?u8 {
     assert(len > 0);
@@ -764,7 +1026,10 @@ fn alloc(
 ) ?[*]u8 {
     const bin = binFromRequest(len, alignment) orelse {
         @branchHint(.unlikely);
-        return page_allocator.rawAlloc(len, alignment, return_address);
+        return switch (Big.fromRequest(len, alignment)) {
+            .mapping => mappings.take(),
+            .direct => page_allocator.rawAlloc(len, alignment, return_address),
+        };
     };
     const block = heap_local.alloc(bin) orelse return null;
     tsan.release(heap_local);
@@ -782,7 +1047,13 @@ fn resize(
     const bin_old = binFromRequest(memory.len, alignment);
     const bin_new = binFromRequest(len_new, alignment);
     if (bin_old != null or bin_new != null) return bin_old == bin_new;
-    return page_allocator.rawResize(memory, alignment, len_new, return_address);
+    const big_old: Big = .fromRequest(memory.len, alignment);
+    const big_new: Big = .fromRequest(len_new, alignment);
+    if (big_old != big_new) return false;
+    return switch (big_old) {
+        .mapping => true,
+        .direct => page_allocator.rawResize(memory, alignment, len_new, return_address),
+    };
 }
 
 fn remap(
@@ -797,7 +1068,13 @@ fn remap(
     if (bin_old != null or bin_new != null) {
         return if (bin_old == bin_new) memory.ptr else null;
     }
-    return page_allocator.rawRemap(memory, alignment, len_new, return_address);
+    const big_old: Big = .fromRequest(memory.len, alignment);
+    const big_new: Big = .fromRequest(len_new, alignment);
+    if (big_old != big_new) return null;
+    return switch (big_old) {
+        .mapping => memory.ptr,
+        .direct => page_allocator.rawRemap(memory, alignment, len_new, return_address),
+    };
 }
 
 fn free(
@@ -808,7 +1085,10 @@ fn free(
 ) void {
     const bin = binFromRequest(memory.len, alignment) orelse {
         @branchHint(.unlikely);
-        return page_allocator.rawFree(memory, alignment, return_address);
+        return switch (Big.fromRequest(memory.len, alignment)) {
+            .mapping => mappings.give(@alignCast(memory.ptr)),
+            .direct => page_allocator.rawFree(memory, alignment, return_address),
+        };
     };
     const block: *Block = @ptrCast(@alignCast(memory.ptr));
     const segment = Segment.fromAddress(@intFromPtr(block));
@@ -828,6 +1108,57 @@ test {
     _ = @import("test.zig");
 }
 
+test "the mapping cache keeps what is in use and drains when idle" {
+    if (is_wasm) return error.SkipZigTest;
+    const period = mappings.trim_period_ms;
+    var given: [3]mappings.Mapping = undefined;
+    for (&given) |*mapping| mapping.* = mappings.take().?;
+
+    while (!mappings.lock.tryLock()) std.atomic.spinLoopHint();
+    defer mappings.lock.unlock();
+    // Whatever earlier tests left is not needed, in any order.
+    var now = mappings.trim_last;
+    while (mappings.cached_count > 0) {
+        now += period;
+        if (mappings.trim(now)) |mapping| mappings.unmap(mapping);
+    }
+
+    for (given) |mapping| {
+        mappings.cached[mappings.cached_count] = mapping;
+        mappings.cached_count += 1;
+    }
+    // In use: the cache was empty at some point of each period.
+    now += period;
+    try std.testing.expectEqual(null, mappings.trim(now));
+    mappings.cached_count -= 1;
+    const taken = mappings.cached[mappings.cached_count];
+    try std.testing.expectEqual(given[2], taken);
+    try std.testing.expectEqual(null, mappings.trim(now + 1));
+    // Two were never taken for a whole period: the oldest goes first.
+    now += period;
+    try std.testing.expectEqual(given[0], mappings.trim(now));
+    try std.testing.expectEqual(null, mappings.trim(now + period - 1));
+    now += period;
+    try std.testing.expectEqual(given[1], mappings.trim(now));
+    now += period;
+    try std.testing.expectEqual(null, mappings.trim(now));
+    for (given) |mapping| mappings.unmap(mapping);
+}
+
+test "big allocations resize in place within a mapping" {
+    const big = block_size_max + 1;
+    const memory = allocator.rawAlloc(big, .@"8", 0).?;
+    try std.testing.expect(@intFromPtr(memory) % segment_size == 0);
+    @memset(memory[0..big], 0xaa);
+    try std.testing.expect(allocator.rawResize(memory[0..big], .@"8", segment_size, 0));
+    try std.testing.expectEqual(memory, allocator.rawRemap(memory[0..segment_size], .@"8", big, 0));
+    // Neither a page nor a direct mapping can take over in place.
+    try std.testing.expect(!allocator.rawResize(memory[0..big], .@"8", block_size_max, 0));
+    try std.testing.expect(!allocator.rawResize(memory[0..big], .@"8", segment_size + 1, 0));
+    try std.testing.expectEqual(null, allocator.rawRemap(memory[0..big], .@"8", segment_size + 1, 0));
+    allocator.rawFree(memory[0..big], .@"8", 0);
+}
+
 test "size classes" {
     var bin_previous: u8 = 1;
     for (1..block_size_max + 1) |size_usize| {
@@ -843,7 +1174,7 @@ test "size classes" {
     try std.testing.expectEqual(bin_count - 1, bin_previous);
 }
 
-/// For tests. Segments kept for reuse are included.
+/// For tests. Counts the segments of heaps, with the spare one of each.
 pub fn segmentsMapped() u32 {
     return segments_mapped.load(.monotonic);
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const mimalloc = @import("root.zig");
 const gpa = mimalloc.allocator;
 const testing = std.testing;
@@ -13,7 +14,7 @@ test "std allocator suite" {
 test "every alignment is honored" {
     for (0..21) |log2| {
         const alignment: std.mem.Alignment = @fromBackingInt(@intCast(log2));
-        for ([_]usize{ 1, 7, 100, 2049, 9000, 65536, 65537 }) |len| {
+        for ([_]usize{ 1, 7, 100, 2049, 9000, 65536, 65537, 300_000, 524_288, 524_289 }) |len| {
             var pointers: [9][*]u8 = undefined;
             for (&pointers) |*p| {
                 p.* = gpa.rawAlloc(len, alignment, 0).?;
@@ -30,7 +31,8 @@ test "empty segments go back to the operating system" {
     const blocks = try testing.allocator.alloc([]u8, 64 * 1024);
     defer testing.allocator.free(blocks);
     for (blocks) |*block| block.* = try gpa.alloc(u8, 1024);
-    try testing.expect(mimalloc.segmentsMapped() >= before + 16);
+    // 64 MiB are 16 segments, less what earlier tests left free in theirs.
+    try testing.expect(mimalloc.segmentsMapped() >= before + 8);
     for (blocks) |block| gpa.free(block);
     try testing.expect(mimalloc.segmentsMapped() <= before + 1);
 }
@@ -52,6 +54,7 @@ const Ring = struct {
 
 // https://codeberg.org/ziglang/zig/issues/36969
 test "one thread allocates and another one frees" {
+    if (builtin.single_threaded) return error.SkipZigTest;
     for ([_]usize{ 16, 400, 3000, 20000 }) |len| {
         const before = mimalloc.segmentsMapped();
         const count = 100_000;
@@ -84,6 +87,7 @@ fn churn(index: usize) void {
 }
 
 test "threads come and go" {
+    if (builtin.single_threaded) return error.SkipZigTest;
     const before = mimalloc.segmentsMapped();
     for (0..2000) |round| {
         var threads: [3]std.Thread = undefined;
@@ -141,6 +145,7 @@ fn stress(shared: []std.atomic.Value(?*Tagged), seed: u64) void {
 }
 
 test "stress with more threads than heaps" {
+    if (builtin.single_threaded) return error.SkipZigTest;
     var shared: [1024]std.atomic.Value(?*Tagged) = @splat(.init(null));
     var threads: [40]std.Thread = undefined;
     for (&threads, 0..) |*thread, i| {

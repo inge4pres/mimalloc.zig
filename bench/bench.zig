@@ -1,4 +1,4 @@
-//! usage: bench <smp|mimalloc|c> <local|mixed|handoff|churn>
+//! usage: bench <smp|mimalloc|c> <local|mixed|handoff|churn|large|build>
 //! Prints wall time and peak RSS. Linux only.
 //! `c` is the C mimalloc, available when built with -Dmimalloc-c=<sources>.
 const std = @import("std");
@@ -36,7 +36,7 @@ fn cFree(_: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
     mi_free(memory.ptr);
 }
 
-const Workload = enum { local, mixed, handoff, churn };
+const Workload = enum { local, mixed, handoff, churn, large, build };
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -61,6 +61,8 @@ pub fn main(init: std.process.Init) !void {
             try spawnAll(8, mixed, .{ gpa, shared });
         },
         .handoff => try handoff(gpa),
+        .large => try spawnAll(8, large, .{gpa}),
+        .build => try spawnAll(8, build, .{gpa}),
         .churn => for (0..10_000) |_| try spawnAll(3, churn, .{gpa}),
     }
     const elapsed = start.durationTo(.now(init.io, .awake));
@@ -97,6 +99,39 @@ fn local(seed: usize, gpa: Allocator) void {
         block.*[0] = 1;
     }
     for (blocks) |block| gpa.free(block);
+}
+
+/// Buffers from 16 KiB to 1 MiB, each touched once per 4 KiB.
+fn large(seed: usize, gpa: Allocator) void {
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const random = prng.random();
+    var blocks: [16][]u8 = @splat(&.{});
+    for (0..200_000) |_| {
+        const block = &blocks[random.uintLessThan(usize, blocks.len)];
+        gpa.free(block.*);
+        const len = random.intRangeAtMost(usize, 8 * 1024, @as(usize, 16 * 1024) <<
+            random.uintLessThan(u5, 7));
+        block.* = gpa.alloc(u8, len) catch @panic("OOM");
+        var i: usize = 0;
+        while (i < len) : (i += 4096) block.*[i] = 1;
+    }
+    for (blocks) |block| gpa.free(block);
+}
+
+/// Allocates a lot, then frees it all, like building and dropping a tree.
+fn build(seed: usize, gpa: Allocator) void {
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const random = prng.random();
+    const blocks = gpa.alloc([]u8, 200_000) catch @panic("OOM");
+    defer gpa.free(blocks);
+    for (0..50) |_| {
+        for (blocks) |*block| {
+            block.* = gpa.alloc(u8, random.intRangeAtMost(usize, 16, 256)) catch
+                @panic("OOM");
+            block.*[0] = 1;
+        }
+        for (blocks) |block| gpa.free(block);
+    }
 }
 
 const Shared = [32 * 1024]std.atomic.Value(usize);
