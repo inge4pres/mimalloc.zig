@@ -37,7 +37,8 @@
 //! ## Freeing
 //!
 //! The owner of the heap puts a block on `Page.free`. Any other thread pushes
-//! it on the atomic `Page.remote_free`, which never waits.
+//! it on the atomic `Page.remote_free`, which never waits. It first holds
+//! back a few blocks of the same page in `Heap.batches`, to push them at once.
 //!
 //! Full pages leave the queue of their size class, so allocation never scans
 //! them. The first remote free into a full page clears `full_bit` and thereby
@@ -361,6 +362,23 @@ const Segment = struct {
     }
 };
 
+const Batch = struct {
+    page: ?*Page = null,
+    head: ?*Block = null,
+    tail: *Block = undefined,
+    count: u32 = 0,
+    /// As the callers of `free` gave them, which is close enough.
+    bytes: u32 = 0,
+};
+
+/// A build option. Without it each remote free is pushed on its own, which
+/// suits threads freeing blocks of many pages in no order.
+const batch_enabled = @import("config").remote_free_batch;
+
+/// What a thread holds back at most. Their owner cannot use these blocks
+/// meanwhile, and they stay if the thread never frees nor allocates again.
+const batched_bytes_max = 256 * 1024;
+
 const Heap = struct {
     _: void align(std.atomic.cache_line) = {},
 
@@ -374,6 +392,9 @@ const Heap = struct {
     segment_spare: ?*Segment = null,
     /// Counts `allocSlow`.
     slow_count: u32 = 0,
+    /// Blocks of other heaps which are freed but not pushed yet, by page.
+    batches: [if (batch_enabled) 16 else 0]Batch = @splat(.{}),
+    batched_bytes: u32 = 0,
     /// Link in `heaps`, constant once published.
     next: ?*Heap = null,
 
@@ -402,6 +423,7 @@ const Heap = struct {
             heapAcquire() orelse return null
         else
             heap_or_empty;
+        if (heap.batched_bytes != 0) heap.batchFlush();
         heap.slow_count +%= 1;
         if (heap.slow_count % 64 == 0) mappings.tick();
         heap.delayedDrain();
@@ -439,23 +461,26 @@ const Heap = struct {
         if (page.used == 0) heap.pageEmptied(page);
     }
 
-    /// For any other thread, never waits. Once the block is pushed
-    /// the page may be unmapped at any time, unless it was full: then it
-    /// stays until the owner finds it in `delayed`.
-    fn freeRemote(heap: *Heap, page: *Page, block: *Block) void {
-        const base = @intFromPtr(Segment.fromAddress(@intFromPtr(block)));
-        const offset: u64 = @intFromPtr(block) - base;
+    /// For any thread but the owner of the page, never waits. Pushes a
+    /// list of `count` blocks. After that the page may be unmapped at any
+    /// time, unless it was full: then it stays until its owner finds it in
+    /// `delayed`.
+    fn freeRemote(page: *Page, head: *Block, tail: *Block, count: u32) void {
+        assert(count > 0);
+        const segment = Segment.fromAddress(@intFromPtr(page));
+        const base = @intFromPtr(segment);
+        const offset: u64 = @intFromPtr(head) - base;
         assert(offset & full_bit == 0);
         var word = page.remote_free.load(.monotonic);
         while (true) {
             const offset_head: u32 = @truncate(word & ~full_bit);
-            block.next = if (offset_head == 0)
+            tail.next = if (offset_head == 0)
                 null
             else
                 @ptrFromInt(base + offset_head);
             word = page.remote_free.cmpxchgWeak(
                 word,
-                ((word >> 32) + 1) << 32 | offset,
+                ((word >> 32) + count) << 32 | offset,
                 .acq_rel,
                 .monotonic,
             ) orelse break;
@@ -463,16 +488,56 @@ const Heap = struct {
         if (word & full_bit == 0) return;
 
         assert(word == full_bit);
-        var head = heap.delayed.load(.monotonic);
+        const heap = segment.heap;
+        var delayed_head = heap.delayed.load(.monotonic);
         while (true) {
-            page.delayed_next = head;
-            head = heap.delayed.cmpxchgWeak(
-                head,
+            page.delayed_next = delayed_head;
+            delayed_head = heap.delayed.cmpxchgWeak(
+                delayed_head,
                 page,
                 .release,
                 .monotonic,
             ) orelse break;
         }
+    }
+
+    /// Holds back blocks of another heap, to push all those of a page with
+    /// one atomic operation, on a cache line which then moves between cores
+    /// once instead of once per block. Until then the blocks count as used.
+    ///
+    /// Reads nothing of the page: its first cache line is the one its owner
+    /// writes for every block, and sharing it was measured to cost `mixed`
+    /// a fifth of its speed.
+    fn batchPush(heap: *Heap, page: *Page, block: *Block, len: u32) void {
+        assert(Segment.fromAddress(@intFromPtr(page)).heap != heap);
+        var key = @intFromPtr(page) / @sizeOf(Page);
+        // Pages with the same index in different segments.
+        key ^= key >> 15;
+        const batch = &heap.batches[key % heap.batches.len];
+        if (batch.page != page) {
+            heap.batchPublish(batch);
+            batch.page = page;
+            batch.tail = block;
+        }
+        block.next = batch.head;
+        batch.head = block;
+        batch.count += 1;
+        batch.bytes += len;
+        heap.batched_bytes += len;
+        if (heap.batched_bytes >= batched_bytes_max) heap.batchFlush();
+    }
+
+    fn batchPublish(heap: *Heap, batch: *Batch) void {
+        const page = batch.page orelse return;
+        assert(batch.count > 0);
+        heap.batched_bytes -= batch.bytes;
+        freeRemote(page, batch.head.?, batch.tail, batch.count);
+        batch.* = .{};
+    }
+
+    fn batchFlush(heap: *Heap) void {
+        for (&heap.batches) |*batch| heap.batchPublish(batch);
+        assert(heap.batched_bytes == 0);
     }
 
     fn delayedDrain(heap: *Heap) void {
@@ -942,6 +1007,8 @@ fn heapAcquire() ?*Heap {
     } else heapCreate(tid_self, pid_self) orelse return null;
 
     tsan.acquire(heap);
+    // What a dead owner left.
+    heap.batchFlush();
     heap_local = heap;
     if (exit_hook) exitHookArm(heap);
     return heap;
@@ -1000,6 +1067,7 @@ fn exitHook(pointer: *anyopaque) callconv(.c) void {
     // Destructors running after this one may allocate: then the thread
     // acquires a heap again and this runs once more.
     heap_local = &heap_empty;
+    heap.batchFlush();
     const word = heap.owner.load(.monotonic);
     heap.owner.store(((word >> 32) + 1) << 32, .release);
 }
@@ -1141,13 +1209,29 @@ fn free(
     const page = segment.pageOf(block);
     assert(page.bin == bin);
 
-    const heap = segment.heap;
-    if (heap == heap_local) {
+    const heap = heap_local;
+    if (heap == segment.heap) {
         @branchHint(.likely);
         heap.freeLocal(page, block);
         return tsan.release(heap);
     }
-    heap.freeRemote(page, block);
+    if (!batch_enabled) return Heap.freeRemote(page, block, block, 1);
+    freeRemoteBatched(heap, page, block, @intCast(memory.len));
+}
+
+/// A thread which only ever frees gets a heap too, for its batches.
+fn freeRemoteBatched(
+    heap_or_empty: *Heap,
+    page: *Page,
+    block: *Block,
+    len: u32,
+) void {
+    const heap = if (heap_or_empty == &heap_empty)
+        heapAcquire() orelse return Heap.freeRemote(page, block, block, 1)
+    else
+        heap_or_empty;
+    heap.batchPush(page, block, len);
+    tsan.release(heap);
 }
 
 test {

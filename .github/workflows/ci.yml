@@ -61,6 +61,18 @@ jobs:
           version: ${{ env.ZIG_VERSION }}
       - run: zig build test -Dtsan --summary all
 
+  # The other value of the build option, which is other code in `free`.
+  no-batch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: zig build test -Dremote-free-batch=false --summary all
+      - run: zig build test -Dremote-free-batch=false -Dtsan --summary all
+
   wasm:
     runs-on: ubuntu-24.04
     steps:
@@ -69,7 +81,8 @@ jobs:
         with:
           version: ${{ env.ZIG_VERSION }}
       - uses: bytecodealliance/actions/wasmtime/setup@v1
-      - run: zig test src/root.zig -target wasm32-wasi --test-cmd wasmtime --test-cmd-bin
+      - run: zig build test-bin -Dtarget=wasm32-wasi
+      - run: wasmtime zig-out/bin/test.wasm
 
   # Linux only, as `bench` reads the peak memory from /proc.
   bench:

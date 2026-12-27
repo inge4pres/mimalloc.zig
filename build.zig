@@ -12,7 +12,25 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = tsan,
     });
 
-    const tests = b.addTest(.{ .root_module = mimalloc });
+    const config = b.addOptions();
+    config.addOption(bool, "remote_free_batch", b.option(
+        bool,
+        "remote-free-batch",
+        "Hold back blocks freed for other threads, to push them at once (default: true)",
+    ) orelse true);
+    mimalloc.addOptions("config", config);
+
+    const test_filters = b.option(
+        []const []const u8,
+        "test-filter",
+        "Only run tests whose name contains this",
+    ) orelse &.{};
+    const tests = b.addTest(.{ .root_module = mimalloc, .filters = test_filters });
+    // For targets which the host cannot run, such as Wasm with a runtime
+    // whose options `zig build -fwasmtime` does not know.
+    const test_bin_step = b.step("test-bin", "Install the test binary");
+    test_bin_step.dependOn(&b.addInstallArtifact(tests, .{}).step);
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
 

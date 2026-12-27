@@ -152,29 +152,36 @@ fn mixed(seed: usize, gpa: Allocator, shared: *Shared) void {
     }
 }
 
-const handoff_count = 10_000_000;
+const handoff_batches = 10_000;
 const handoff_len = 400;
-var ring: [1024]std.atomic.Value(?[*]u8) = @splat(.init(null));
+const Batch = [1024][*]u8;
+/// A batch belongs to the producer while its flag is clear, and to the
+/// consumer while it is set.
+var batches: [8]Batch = undefined;
+var batches_ready: [8]std.atomic.Value(bool) = @splat(.init(false));
 
 fn handoffConsume(gpa: Allocator) void {
-    for (0..handoff_count) |i| {
-        const p = while (true) {
-            if (ring[i % ring.len].swap(null, .acquire)) |p| break p;
-            std.atomic.spinLoopHint();
-        };
-        gpa.free(p[0..handoff_len]);
+    for (0..handoff_batches) |i| {
+        const ready = &batches_ready[i % batches.len];
+        while (!ready.load(.acquire)) std.atomic.spinLoopHint();
+        for (&batches[i % batches.len]) |p| gpa.free(p[0..handoff_len]);
+        ready.store(false, .release);
     }
 }
 
-/// One thread allocates, another one frees.
+/// One thread allocates, another one frees. In batches, so that the threads
+/// meet once per thousand blocks and the rest of the time is the allocator's.
 fn handoff(gpa: Allocator) !void {
     const thread = try std.Thread.spawn(.{}, handoffConsume, .{gpa});
-    for (0..handoff_count) |i| {
-        const block = try gpa.alloc(u8, handoff_len);
-        block[0] = 1;
-        while (ring[i % ring.len].load(.monotonic) != null)
-            std.atomic.spinLoopHint();
-        ring[i % ring.len].store(block.ptr, .release);
+    for (0..handoff_batches) |i| {
+        const ready = &batches_ready[i % batches.len];
+        while (ready.load(.acquire)) std.atomic.spinLoopHint();
+        for (&batches[i % batches.len]) |*p| {
+            const block = try gpa.alloc(u8, handoff_len);
+            block[0] = 1;
+            p.* = block.ptr;
+        }
+        ready.store(true, .release);
     }
     thread.join();
 }
